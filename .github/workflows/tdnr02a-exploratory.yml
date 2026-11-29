@@ -1,0 +1,218 @@
+name: TDNR-02A Exploratory Regularization
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        required: true
+        type: choice
+        options: [alpha-a, alpha-b]
+      source_sha:
+        required: true
+        type: string
+      confirmation:
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: tdnr02a-exploratory
+  cancel-in-progress: false
+jobs:
+  evaluate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      MODE: ${{ inputs.mode }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+    steps:
+      - name: Validate authorization and source selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = kymuco/adaptive-reservoir
+          test "$GITHUB_ACTOR" = kymuco
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$CONFIRMATION" = APPROVE-TDNR02A-EXPLORATORY
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$MODE" == alpha-a || "$MODE" == alpha-b ]]
+      - name: Checkout exact research data
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: research-data
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout frozen scientific implementation
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: fc4823b96e3c8c065952485a5765a01a67ce3001
+          path: frozen
+          persist-credentials: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11.9'
+      - name: Install pinned NumPy
+        run: |
+          python -m pip install --only-binary=:all: --no-deps numpy==1.26.4
+      - name: Run bounded exploratory experiment
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I -B - <<'PYTHON'
+          import hashlib
+          import json
+          import math
+          import os
+          import re
+          import subprocess
+          import sys
+          from dataclasses import replace
+          from pathlib import Path
+          
+          FROZEN = 'fc4823b96e3c8c065952485a5765a01a67ce3001'
+          FRONTIER = 'bb45fd76fac81fdcacc8f1bbf33301de9a97eed4'
+          CONFIG_PATH = 'docs/experiments/tdnr02a_config.md'
+          SCHEMA = 'tdnr-02a.exploratory.v1'
+          MODES = {'alpha-a': 0.01, 'alpha-b': 0.1}
+          SEEDS = (200, 201, 202)
+          CONDITIONS = {'clean': (0.0, 0.0), 'input-0.8': (0.8, 0.0), 'target-0.8': (0.0, 0.8)}
+          WINDOWS = ('pre', 'early_post', 'late_post')
+          METRICS = ('mae', 'rmse')
+          
+          
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+          
+          
+          def unique(pairs):
+              obj = {}
+              for k, v in pairs:
+                  require(k not in obj, 'duplicate config key')
+                  obj[k] = v
+              return obj
+          
+          
+          def invalid_constant(value):
+              raise ValueError('invalid JSON constant: ' + value)
+          
+          
+          def parse_config(raw):
+              require(0 < len(raw) <= 4096, 'config size')
+              v = json.loads(raw.decode('utf-8'), object_pairs_hook=unique, parse_constant=invalid_constant)
+              require(type(v) is dict and set(v) == {'schema', 'baseline_alpha', 'candidate_alphas', 'hypothesis'}, 'config keys')
+              require(v['schema'] == SCHEMA, 'config schema')
+              require(type(v['baseline_alpha']) is float and v['baseline_alpha'] == 0.001, 'baseline alpha')
+              require(type(v['candidate_alphas']) is dict and set(v['candidate_alphas']) == set(MODES), 'candidate keys')
+              require(all(type(v['candidate_alphas'][k]) is float and v['candidate_alphas'][k] == a for k, a in MODES.items()), 'candidate alpha')
+              require(type(v['hypothesis']) is str and 20 <= len(v['hypothesis'].strip()) <= 800, 'hypothesis length')
+              return v
+          
+          
+          def git(repo, *args):
+              return subprocess.check_output(['git', '-C', str(repo), *args])
+          
+          
+          def read_config(repo, source, frontier=FRONTIER):
+              require(re.fullmatch('[0-9a-f]{40}', source) is not None, 'source SHA')
+              require(git(repo, 'rev-parse', 'HEAD').decode().strip() == source, 'wrong source checkout')
+              # Allow initial publication and at most one linear correction. Never execute source checkout code.
+              chain = git(repo, 'rev-list', '--parents', '--first-parent', frontier + '..' + source).decode().splitlines()
+              require(1 <= len(chain) <= 2, 'source lineage length')
+              parent = frontier
+              for line in reversed(chain):
+                  fields = line.split()
+                  require(len(fields) == 2 and fields[1] == parent, 'source lineage')
+                  require(git(repo, 'diff', '--name-only', parent, fields[0]).decode().splitlines() == [CONFIG_PATH], 'unexpected changed path')
+                  parent = fields[0]
+              require(parent == source, 'source lineage head')
+              require(git(repo, 'diff', '--name-status', frontier, source).decode().splitlines() == ['A\t' + CONFIG_PATH], 'config must be new')
+              obj = git(repo, 'ls-tree', source, '--', CONFIG_PATH).decode().strip().split('\t')
+              require(len(obj) == 2 and obj[1] == CONFIG_PATH and obj[0].startswith('100644 blob '), 'config must be ordinary file')
+              selector = source + ':' + CONFIG_PATH
+              require(0 < int(git(repo, 'cat-file', '-s', selector)) <= 4096, 'config blob size')
+              raw = git(repo, 'show', selector)
+              return parse_config(raw), hashlib.sha256(raw).hexdigest()
+          
+          
+          def scores(comparison):
+              require(tuple(w.name for w in comparison.windows) == WINDOWS, 'unexpected windows')
+              out = [float(getattr(w, m)) for w in comparison.windows for m in METRICS]
+              require(all(math.isfinite(x) and x >= 0 for x in out), 'nonfinite or negative score')
+              return out
+          
+          
+          def evaluate(mode, config, compare, fixed_config, fixed_reservoir):
+              require(mode in MODES, 'unknown mode')
+              alpha = config['candidate_alphas'][mode]
+              candidate = replace(fixed_reservoir, readout=replace(fixed_reservoir.readout, ridge_alpha=alpha))
+              rows = []
+              for condition, (input_noise, target_noise) in CONDITIONS.items():
+                  stream = replace(fixed_config, input_noise=input_noise, target_noise=target_noise)
+                  for seed in SEEDS:
+                      base = {v.model: v for v in compare(stream, seeds=(seed,), score_window=128, reservoir_config=fixed_reservoir)}
+                      trial = {v.model: v for v in compare(stream, seeds=(seed,), score_window=128, reservoir_config=candidate)}
+                      expected = {'adaptive_reservoir', 'zero', 'persistence', 'lag_buffer_ridge'}
+                      require(set(base) == set(trial) == expected, 'model set changed')
+                      require(all(x.seed == seed for x in (*base.values(), *trial.values())), 'seed changed')
+                      # Ensure unchanged comparators still agree. Do not silently drop unfavorable scores.
+                      for k in ('zero', 'persistence', 'lag_buffer_ridge'):
+                          require(scores(base[k]) == scores(trial[k]), 'fixed comparator changed')
+                      rows.append(dict(condition=condition, seed=seed, baseline=scores(base['adaptive_reservoir']), candidate=scores(trial['adaptive_reservoir']), ridge=scores(base['lag_buffer_ridge']), persistence=scores(base['persistence'])))
+              return rows
+          
+          
+          def build_report(mode, source, config_digest, config, rows, run_id, attempt, numpy_version, python_version):
+              report = dict(schema=SCHEMA, source_sha=source, frozen_scientific_sha=FROZEN, research_frontier=FRONTIER, config_sha256=config_digest, run_id=run_id, run_attempt=attempt, mode=mode, baseline_alpha=config['baseline_alpha'], candidate_alpha=config['candidate_alphas'][mode], seeds=list(SEEDS), conditions=CONDITIONS, windows=list(WINDOWS), metric_order=list(METRICS), layout='Each array: [pre MAE, pre RMSE, early_post MAE, early_post RMSE, late_post MAE, late_post RMSE].', rows=rows, python=python_version, numpy=numpy_version, exploratory_only=True, holdout_used=False)
+              data = (json.dumps(report, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode()
+              require(len(data) <= 8192, 'report exceeds Codexia limit')
+              return data
+          
+          
+          def main():
+              source, mode = os.environ['SOURCE_SHA'], os.environ['MODE']
+              require(mode in MODES, 'unknown mode')
+              root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+              data_root, frozen = root / 'research-data', root / 'frozen'
+              config, config_digest = read_config(data_root, source)
+              require(git(frozen, 'rev-parse', 'HEAD').decode().strip() == FROZEN, 'wrong frozen checkout')
+              require(not git(frozen, 'status', '--porcelain'), 'dirty frozen source')
+              sys.path.insert(0, str(frozen / 'src'))
+              import numpy as np
+              import adaptive_reservoir as ar
+              from adaptive_reservoir.benchmarks import tdnr_compare, tdnr_experiment
+              for mod in (ar, tdnr_compare, tdnr_experiment):
+                  require(Path(mod.__file__).resolve().is_relative_to(frozen / 'src'), 'wrong module origin')
+              fixed = tdnr_experiment.FIXED_CONFIG
+              reservoir = tdnr_experiment.FIXED_RESERVOIR
+              require((fixed.n_samples, fixed.drift_at, fixed.delay_before, fixed.delay_after, fixed.scenario, fixed.signal_kind, fixed.input_noise, fixed.target_noise) == (4000, 2000, 3, 12, 'abrupt', 'sinusoidal', 0.0, 0.0), 'frozen generator contract')
+              require((reservoir.n_cells, reservoir.input_dim, reservoir.topology, reservoir.feature_mode, reservoir.dtype, reservoir.readout.name, reservoir.readout.ridge_alpha, reservoir.readout.window_size, reservoir.readout.update_interval) == (96, 2, 'ring_shortcuts', 'multi_raw', 'float64', 'sliding_ridge', 0.001, 128, 1), 'frozen reservoir contract')
+              require(np.__version__ == '1.26.4' and sys.version_info[:3] == (3, 11, 9), 'environment changed')
+              run_id, attempt = int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
+              require(run_id > 0 and attempt == 1, 'run identity')
+              rows = evaluate(mode, config, tdnr_compare.run_tdnr_comparison, fixed, reservoir)
+              report = build_report(mode, source, config_digest, config, rows, run_id, attempt, np.__version__, '.'.join(map(str, sys.version_info[:3])))
+              dest = Path(os.environ['RUNNER_TEMP']) / 'tdnr02a-evidence'
+              dest.mkdir(exist_ok=False)
+              (dest / 'report.json').write_bytes(report)
+              print('TDNR02A_REPORT_SHA256=' + hashlib.sha256(report).hexdigest(), flush=True)
+          
+          
+          if __name__ == '__main__':
+              main()
+          PYTHON
+      - name: Upload evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tdnr02a-evidence
+          path: ${{ runner.temp }}/tdnr02a-evidence/report.json
+          if-no-files-found: error
+          retention-days: 30
