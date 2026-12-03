@@ -77,9 +77,9 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --check <<'HASHES'
-          f732902cb967355135961ab6be8af53a2e0cd4f6b4174d94668fb65b6a81ba7f  infra/.github/ar-diag-01/tools/dw87e_regime_campaign_v1.py
-          e366abbfab648a1bc29fa1dccdb9c3fec956b43a7e59706b79d3f27a2e041c49  infra/.github/ar-diag-01/tools/dw87e_regime_trace_runner_v1.py
-          9eb05346fb54fea37f27396b4581bc9142328d82d1ee38604b04444c0ce029e1  infra/.github/ar-diag-01/tools/dw87e_regime_workflow_v1.py
+          4646414ee87ff413a47f38e2be2d7bfc41a8472f36f2d3586baacc264c7184b6  infra/.github/ar-diag-01/tools/dw87e_regime_campaign_v1.py
+          9abfe3df9c180ef05fbb9307b897d29c94fe7c29ea55ac041bce337d18a71d39  infra/.github/ar-diag-01/tools/dw87e_regime_trace_runner_v1.py
+          e0aec51f20020453a0321e4f7965f543579a1ff27167b40a2a2c003c7c97b1c7  infra/.github/ar-diag-01/tools/dw87e_regime_workflow_v1.py
           HASHES
       - name: Verify prior gate and collect bounded trace
         shell: bash
